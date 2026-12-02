@@ -1,0 +1,31 @@
+name: Sync Fly formatter model
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [master]
+    paths:
+      - fly.toml
+      - .github/workflows/formatter-model.yml
+      - scripts/sync-formatter-model.py
+
+permissions:
+  contents: read
+concurrency:
+  group: fly-formatter-model
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: superfly/flyctl-actions/setup-flyctl@ed8efb33836e8b2096c7fd3ba1c8afe303ebbff1
+      - name: Verify the installed formatter and sync its model
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+        run: python3 scripts/sync-formatter-model.py
