@@ -1,0 +1,88 @@
+name: Restore extractor without the completed Phase 0 experiment
+
+on:
+  push:
+    branches: [master]
+    paths: [.github/workflows/finish-phase0.yml]
+
+permissions: {}
+concurrency:
+  group: fly-formatter-model
+  cancel-in-progress: false
+
+jobs:
+  recover:
+    if: >-
+      github.repository == 'apolito53/youtube-transcript-extractor' &&
+      github.event.before == '4463c30a518fd5bc59d14bf9c6211550584b9096' &&
+      github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: superfly/flyctl-actions/setup-flyctl@ed8efb33836e8b2096c7fd3ba1c8afe303ebbff1
+      - name: Disable only the synthetic test on the installed image
+        shell: python
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+        run: |
+          import json
+          import subprocess
+
+          APP = "youtube-transcript-extractor-gtphbw"
+          DIGEST = "sha256:5051c527d4ac04df2240be7aa41c66f31dd46c31d260051d851a63c06923fd75"
+          FLAG = "YTX_PHASE0_X402_ENABLED"
+
+          def require(condition, message):
+              if not condition:
+                  raise SystemExit("Refused: " + message)
+
+          def fly(*args):
+              result = subprocess.run(["flyctl", *args, "--app", APP], capture_output=True, timeout=120)
+              require(result.returncode == 0, "Fly " + args[0] + " " + args[1] + " failed")
+              return result.stdout
+
+          def machine():
+              items = json.loads(fly("machine", "list", "--json"))
+              require(len(items) == 1, "unexpected machine count")
+              m = items[0]
+              ref = m.get("image_ref") or {}
+              require(ref.get("digest") == DIGEST and ref.get("repository") == APP, "image drift")
+              mounts = m["config"].get("mounts") or []
+              require(len(mounts) == 1 and mounts[0].get("path") == "/data" and mounts[0].get("volume"),
+                      "unexpected storage")
+              return m
+
+          def secrets():
+              entries = json.loads(fly("secrets", "list", "--json"))
+              return [{k.lower(): v for k,v in row.items()} for row in entries]
+
+          old = machine()
+          require(old["state"] == "stopped", "expected the failed machine to be stopped")
+          rows = secrets()
+          require(FLAG in {s.get("name") for s in rows}, "experiment not configured")
+          require(not any("staged" in str(s).lower() or "partial" in str(s).lower() for s in rows),
+                  "pending secret changes")
+          logs = fly("logs", "--no-tail", "--json").lower()
+          require(all(tag in logs for tag in [b"phase0_x402.py", b"_build_real_server", b"get_supported", b"service unavailable"]),
+                  "no matching Phase 0 startup failure")
+          print("Preflight: exact image, one stopped machine, /data, confirmed Phase 0 crash", flush=True)
+          fly("secrets", "set", FLAG + "=false")
+          print("Recovery: disabled the synthetic Phase 0 test", flush=True)
+          current = machine()
+          require(current["id"] == old["id"] and current["config"]["mounts"] == old["config"]["mounts"],
+                  "machine or volume changed")
+          print("Verified: identical machine, image digest and mount")
+      - name: Check public startup without Fly credentials
+        shell: python
+        run: |
+          import json
+          import urllib.request
+          app = "https://youtube-transcript-extractor-gtphbw.fly.dev"
+          with urllib.request.urlopen(app + "/api/health", timeout=65) as r:
+              state = json.load(r)
+          if state.get("status") != "ok" or state.get("phase0_x402_enabled") is not False:
+              raise SystemExit("Check: unexpected health state")
+          with urllib.request.urlopen(app + "/", timeout=20) as r:
+              if r.status != 200:
+                  raise SystemExit("Check: home failed")
+          print("Verified: health and home OK, Phase 0 disabled")
