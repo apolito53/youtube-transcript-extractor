@@ -1,0 +1,82 @@
+name: Inspect Fly startup
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [master]
+    paths: [.github/workflows/fly-startup.yml]
+
+permissions: {}
+
+jobs:
+  inspect:
+    if: github.repository == 'apolito53/youtube-transcript-extractor' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - uses: superfly/flyctl-actions/setup-flyctl@ed8efb33836e8b2096c7fd3ba1c8afe303ebbff1
+      - name: Summarize machine health and recent boot failures
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+        shell: python
+        run: |
+          # Public job logs. Only print counts and fixed labels, never raw Fly output.
+          import json
+          import os
+          import re
+          import subprocess
+          from collections import Counter
+
+          app = "youtube-transcript-extractor-gtphbw"
+          if not os.environ.get("FLY_API_TOKEN"):
+              raise SystemExit("Missing Fly credentials")
+
+          def read_fly(*args):
+              result = subprocess.run(
+                  ["flyctl", *args, "--app", app, "--json"],
+                  capture_output=True, timeout=45, check=False,
+              )
+              if result.returncode:
+                  raise SystemExit(f"Fly {args[0]} read failed ({result.returncode})")
+              return result.stdout.decode("utf-8", errors="replace")
+
+          def label(value, allowed):
+              return value if value in allowed.split() else "unknown"
+
+          machines = json.loads(read_fly("machine", "list"))
+          print("Fly summary: machines", len(machines))
+          for machine in machines:
+              state = label(machine.get("state"), "created starting started stopping stopped suspended failed replacing destroying destroyed")
+              config = machine.get("config") or {}
+              print("Fly summary: state", state, "data mounted",
+                    any(m.get("path") == "/data" for m in config.get("mounts") or []),
+                    "autostart", any(s.get("autostart") for s in config.get("services") or []))
+              for check in machine.get("checks") or []:
+                  print("Fly summary: check", label(check.get("status"), "passing warning critical pending failing"))
+              for event in (machine.get("events") or [])[:6]:
+                  kind = label(event.get("type"), "start stop exit restart launch update create destroy suspend migrate")
+                  info = (event.get("request") or {}).get("exit_event") or {}
+                  code = info.get("exit_code")
+                  print("Fly summary: event", kind, "exit", code if type(code) is int else "-",
+                        "oom", info.get("oom_killed") is True)
+
+          # Snapshot only. Do not stream logs or store an artifact.
+          logs = read_fly("logs", "--no-tail").lower()
+          markers = (
+              "starting machine", "preparing to run", "starting init", "uvicorn running",
+              "application startup complete", "health check", "connection refused",
+              "no healthy", "failed to start", "could not wake", "failed to pull",
+              "out of memory", "oom kill", "killed process", "main child exited",
+              "restart count", "traceback", "error loading asgi", "modulenotfounderror",
+              "importerror", "attributeerror", "valueerror", "typeerror", "runtimeerror",
+              "permission denied", "no space left", "read-only file system", "sqlite3.",
+              "operationalerror", "database is locked", "disk i/o error", "mount failed",
+              "phase0_x402.py", "_build_real_server", "server.initialize()", "get_supported",
+              "facilitator", "/supported", "httpstatuserror", "connecterror", "connecttimeout",
+              "readtimeout", "name resolution", "ssl:", "certificate_verify_failed",
+              "unauthorized", "forbidden", "too many requests", "bad gateway", "service unavailable",
+              "payment requirements", "not supported", "validationerror", "jsondecodeerror",
+          )
+          matches = Counter({word: logs.count(word) for word in markers if word in logs})
+          matches.update(re.findall(r"\b(?:p[a-z]\d{2,3}|[45]\d\d (?=client|server|error))\b", logs))
+          print("Fly summary: log markers", dict(matches))
